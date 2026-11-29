@@ -94,6 +94,32 @@ logger = logging.getLogger(__name__)
 _SCHEDULER_THREAD_JOIN_TIMEOUT_S = 5.0
 _OUTBOX_DRAIN_BATCH_SIZE = 64
 BATCHED_STREAM_CHUNK_BYTES_LIMIT = 16 * 1024
+_LIVE_RUNTIME_INIT_LOCK = threading.Lock()
+_LIVE_RUNTIME_INITIALIZED = False
+
+
+def _resolve_live_runtime_admin_op(
+    action: str,
+) -> Callable[[object, dict[str, object]], object] | None:
+    from sglang_omni.plugins.live_runtime import (
+        get_stage_admin_op,
+        is_live_runtime_enabled,
+    )
+
+    if not is_live_runtime_enabled():
+        return None
+    global _LIVE_RUNTIME_INITIALIZED
+    with _LIVE_RUNTIME_INIT_LOCK:
+        if not _LIVE_RUNTIME_INITIALIZED:
+            from sglang_omni.plugins import load_plugins
+            from sglang_omni.plugins.builtin_live_reload import (
+                register_builtin_live_reload,
+            )
+
+            load_plugins()
+            register_builtin_live_reload()
+            _LIVE_RUNTIME_INITIALIZED = True
+    return get_stage_admin_op(action)
 
 
 GetNextFn = Callable[[str, object], str | list[str] | None]
@@ -1425,6 +1451,18 @@ class Stage:
 
     async def run_admin_operation(self, operation: AdminOperation) -> AdminResult:
         try:
+            action = operation.action
+            payload = dict(operation.payload)
+            plugin_handler = _resolve_live_runtime_admin_op(action)
+            if plugin_handler is not None:
+                loop = asyncio.get_running_loop()
+                outcome = await loop.run_in_executor(
+                    None, lambda: plugin_handler(self, payload)
+                )
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                return self.admin_result_from_outcome(operation, outcome)
+
             handler = getattr(self.scheduler, "admin", None)
             if handler is None:
                 return self.admin_result(
@@ -1435,8 +1473,6 @@ class Stage:
                 )
             else:
                 pass
-            action = operation.action
-            payload = dict(operation.payload)
             loop = asyncio.get_running_loop()
             outcome = await loop.run_in_executor(None, lambda: handler(action, payload))
             if inspect.isawaitable(outcome):

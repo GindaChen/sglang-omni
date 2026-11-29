@@ -9,6 +9,11 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from sglang_omni.utils.cuda_graph_templates import (
+    create_cuda_graph,
+    finalize_cuda_graph,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -35,6 +40,7 @@ class WhisperEncoderCudaGraphRunner:
         input_feature_len: int,
         min_free_gb: float = 3.0,
         warmup_iters: int = 3,
+        keep_graph: bool = False,
     ) -> None:
         self.encoder = encoder
         self.num_mel_bins = int(num_mel_bins)
@@ -44,6 +50,7 @@ class WhisperEncoderCudaGraphRunner:
         self.dtype = parameter.dtype
         self.min_free_bytes = int(float(min_free_gb) * (1024**3))
         self.warmup_iters = max(int(warmup_iters), 1)
+        self.keep_graph = bool(keep_graph)
         self.graphs: dict[int, CapturedGraph] = {}
         self.logged_replay_buckets: set[int] = set()
 
@@ -74,9 +81,10 @@ class WhisperEncoderCudaGraphRunner:
             dtype=self.dtype,
         )
         self.warmup(static_features)
-        graph = torch.cuda.CUDAGraph()
+        graph, needs_instantiate = create_cuda_graph(keep_graph=self.keep_graph)
         with torch.cuda.graph(graph, capture_error_mode="thread_local"):
             static_output = self.encoder(static_features)
+        finalize_cuda_graph(graph, needs_instantiate)
         self.graphs[batch_size] = CapturedGraph(
             graph=graph,
             input_features=static_features,
@@ -125,6 +133,18 @@ class WhisperEncoderCudaGraphRunner:
                         exc,
                     )
                     self.graphs.pop(batch_size, None)
+
+    @torch.no_grad()
+    def recapture_cuda_graphs(self) -> tuple[int, ...]:
+        """Reset all captured buckets and re-capture them."""
+        buckets = self.captured_buckets
+        for captured in self.graphs.values():
+            captured.graph.reset()
+        self.graphs.clear()
+        self.logged_replay_buckets.clear()
+        if buckets:
+            self.capture(buckets)
+        return self.captured_buckets
 
     @torch.no_grad()
     def run(self, input_features: torch.Tensor) -> torch.Tensor:

@@ -16,6 +16,11 @@ from typing import Literal, Protocol, TypedDict
 import torch
 from torch.cuda import _POOL_HANDLE as CudaGraphPoolHandle
 
+from sglang_omni.utils.cuda_graph_templates import (
+    create_cuda_graph,
+    finalize_cuda_graph,
+)
+
 try:
     import torch_npu
 except ImportError:
@@ -87,8 +92,9 @@ class CudaDeviceGraphBackend:
         pool: CudaGraphPoolHandle | None = None,
         stream: torch.cuda.Stream | None = None,
         thread_local_errors: bool = False,
+        keep_graph: bool = False,
     ) -> Iterator[torch.cuda.CUDAGraph]:
-        graph = torch.cuda.CUDAGraph()
+        graph, needs_instantiate = create_cuda_graph(keep_graph=keep_graph)
         kwargs: CudaCaptureKwargs = {}
         if pool is not None:
             kwargs["pool"] = pool
@@ -104,6 +110,7 @@ class CudaDeviceGraphBackend:
             pass
         with torch.cuda.graph(cuda_graph=graph, **kwargs):
             yield graph
+        finalize_cuda_graph(graph, needs_instantiate)
 
 
 class NpuDeviceGraphBackend:
